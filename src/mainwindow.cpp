@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -15,7 +16,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
-#include <QPalette>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
@@ -25,6 +26,7 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QWindow>
 
 using namespace waydrover;
 
@@ -65,10 +67,22 @@ QWidget *collapsibleSection(QWidget *parent, QToolButton **toggleOut,
 QPushButton *cardButton(const QString &text, QWidget *parent)
 {
     auto *btn = new QPushButton(text, parent);
+    btn->setObjectName("primaryButton");
     QFont font = btn->font();
     font.setBold(true);
     btn->setFont(font);
     return btn;
+}
+
+bool isInTitleBar(QWidget *widget, QWidget *titleBar)
+{
+    for (QObject *o = widget; o; o = o->parent()) {
+        if (o == titleBar)
+            return true;
+        if (qobject_cast<QPushButton *>(o))
+            return false;
+    }
+    return false;
 }
 
 } // namespace
@@ -77,47 +91,107 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
     setWindowTitle("Waydrover");
+    setWindowIcon(QIcon(QStringLiteral(":/waydrover.png")));
     resize(640, 600);
     setMinimumSize(520, 400);
 
-    auto *central = new QWidget(this);
-    auto *outer = new QVBoxLayout(central);
-    outer->setContentsMargins(16, 14, 16, 12);
-    outer->setSpacing(10);
+    // Frameless window with a custom titlebar (below). The fixed
+    // near-black + blurple-hint scheme is deliberate: it must look the
+    // same regardless of the user's desktop color scheme.
+    setWindowFlags(windowFlags() | Qt::FramelessWindowHint);
 
-    // Header -------------------------------------------------------------------
-    auto *headerRow = new QHBoxLayout();
-    auto *titleBox = new QVBoxLayout();
-    titleBox->setSpacing(1);
-    auto *title = new QLabel("Waydrover", central);
-    QFont titleFont = title->font();
-    titleFont.setPointSize(titleFont.pointSize() + 4);
-    titleFont.setBold(true);
-    title->setFont(titleFont);
-    titleBox->addWidget(title);
-    auto *subtitle = new QLabel(
-        "Discord voice/Go Live fix, per client — no root, nothing system-wide.",
-        central);
-    QFont subFont = subtitle->font();
-    subFont.setPointSize(qMax(8, subFont.pointSize() - 1));
-    subtitle->setFont(subFont);
-    titleBox->addWidget(subtitle);
-    headerRow->addLayout(titleBox);
-    headerRow->addStretch();
-    auto *refreshBtn = new QPushButton(central);
-    refreshBtn->setIcon(QIcon::fromTheme("view-refresh"));
+    auto *central = new QWidget(this);
+    central->setObjectName("central");
+    central->setStyleSheet(R"(
+QWidget#central { background: #101114; color: #e8e9eb; border: 1px solid #2c3038; }
+QWidget#titleBar { background: #0b0c0f; border-bottom: 1px solid #23262e; }
+QLabel#titleLabel { color: #e8e9eb; font-weight: 600; font-size: 13px; }
+QLabel#statusLabel { color: #9aa3ad; }
+QFrame#clientCard { background: #1a1c21; border: 1px solid #2c3038; border-radius: 10px; }
+QLabel#iconPlate { background: #23262e; border-radius: 9px; }
+QLabel#badge { background: #5865f2; color: #ffffff; border-radius: 7px;
+               padding: 1px 7px; font-size: 11px; font-weight: 600; }
+QPushButton { background: #262a33; color: #e8e9eb; border: 1px solid #333845;
+              border-radius: 7px; padding: 5px 12px; }
+QPushButton:hover { background: #2f3440; }
+QPushButton:pressed { background: #1f222a; }
+QPushButton:disabled { color: #6b7280; }
+QPushButton#primaryButton { background: #5865f2; border-color: #5865f2; color: #ffffff; }
+QPushButton#primaryButton:hover { background: #4752d8; }
+QPushButton#winBtn { background: transparent; border: none; border-radius: 6px;
+                     color: #c9ced6; font-size: 14px; padding: 2px 9px; }
+QPushButton#winBtn:hover { background: #262a33; color: #ffffff; }
+QPushButton#closeBtn:hover { background: #5865f2; color: #ffffff; }
+QLineEdit, QComboBox, QSpinBox, QPlainTextEdit {
+    background: #17191d; border: 1px solid #2c3038; border-radius: 6px;
+    color: #e8e9eb; padding: 3px 6px; selection-background-color: #5865f2; }
+QComboBox::drop-down { border: none; }
+QCheckBox { color: #e8e9eb; }
+QScrollArea { border: none; background: transparent; }
+QScrollArea > QWidget > QWidget { background: transparent; }
+QScrollBar:vertical { background: #101114; width: 10px; margin: 0; border: none; }
+QScrollBar::handle:vertical { background: #2c3038; border-radius: 5px; min-height: 24px; }
+QScrollBar::handle:vertical:hover { background: #3a3f4a; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; border: none; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
+)");
+    auto *outer = new QVBoxLayout(central);
+    outer->setContentsMargins(0, 0, 0, 12);
+    outer->setSpacing(0);
+
+    // Custom titlebar ------------------------------------------------------------
+    titleBar_ = new QWidget(central);
+    titleBar_->setObjectName("titleBar");
+    titleBar_->setFixedHeight(38);
+    auto *titleRow = new QHBoxLayout(titleBar_);
+    titleRow->setContentsMargins(10, 0, 6, 0);
+    titleRow->setSpacing(6);
+    auto *titleIcon = new QLabel(titleBar_);
+    titleIcon->setPixmap(QIcon(QStringLiteral(":/waydrover.png")).pixmap(18, 18));
+    titleRow->addWidget(titleIcon);
+    auto *titleLabel = new QLabel("Waydrover", titleBar_);
+    titleLabel->setObjectName("titleLabel");
+    titleRow->addWidget(titleLabel);
+    titleRow->addStretch();
+    auto *refreshBtn = new QPushButton(QStringLiteral("⟳"), titleBar_);
+    refreshBtn->setObjectName("winBtn");
     refreshBtn->setToolTip("Re-detect Discord clients");
-    refreshBtn->setFlat(true);
     connect(refreshBtn, &QPushButton::clicked, this, [this] {
         refreshDetection();
         updateDoctor();
         refreshLogView();
     });
-    headerRow->addWidget(refreshBtn);
-    outer->addLayout(headerRow);
+    titleRow->addWidget(refreshBtn);
+    auto *minBtn = new QPushButton(QStringLiteral("—"), titleBar_);
+    minBtn->setObjectName("winBtn");
+    minBtn->setToolTip("Minimize");
+    connect(minBtn, &QPushButton::clicked, this,
+            [this] { showMinimized(); });
+    titleRow->addWidget(minBtn);
+    maxBtn_ = new QPushButton(QStringLiteral("▢"), titleBar_);
+    maxBtn_->setObjectName("winBtn");
+    maxBtn_->setToolTip("Maximize");
+    connect(maxBtn_, &QPushButton::clicked, this,
+            [this] { toggleMaximize(); });
+    titleRow->addWidget(maxBtn_);
+    auto *closeBtn = new QPushButton(QStringLiteral("✕"), titleBar_);
+    closeBtn->setObjectName("winBtn");
+    closeBtn->setProperty("closeBtn", true);
+    closeBtn->setStyleSheet("QPushButton#closeBtn:hover { background: #5865f2; color: #ffffff; }");
+    closeBtn->setToolTip("Close");
+    connect(closeBtn, &QPushButton::clicked, this,
+            [this] { close(); });
+    titleRow->addWidget(closeBtn);
+    outer->addWidget(titleBar_);
+
+    auto *content = new QWidget(central);
+    auto *inner = new QVBoxLayout(content);
+    inner->setContentsMargins(16, 12, 16, 0);
+    inner->setSpacing(10);
+    outer->addWidget(content, 1);
 
     // Client cards ---------------------------------------------------------------
-    auto *scroll = new QScrollArea(central);
+    auto *scroll = new QScrollArea(content);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     auto *cardsHost = new QWidget(scroll);
@@ -126,34 +200,34 @@ MainWindow::MainWindow(QWidget *parent)
     cardsLayout_->setSpacing(8);
     cardsLayout_->addStretch();
     scroll->setWidget(cardsHost);
-    outer->addWidget(scroll, 1);
+    inner->addWidget(scroll, 1);
 
-    auto *manualBtn = new QPushButton("+  Custom client binary…", central);
+    auto *manualBtn = new QPushButton("+  Custom client binary…", content);
     manualBtn->setFlat(true);
     manualBtn->setToolTip("Point Waydrover at a client binary that "
                           "detection missed");
     connect(manualBtn, &QPushButton::clicked, this,
             [this] { pickManualClient(); });
-    outer->addWidget(manualBtn, 0, Qt::AlignLeft);
+    inner->addWidget(manualBtn, 0, Qt::AlignLeft);
 
-    statusLabel_ = new QLabel(central);
+    statusLabel_ = new QLabel(content);
+    statusLabel_->setObjectName("statusLabel");
     statusLabel_->setWordWrap(true);
-    statusLabel_->setStyleSheet("color: palette(mid);");
-    outer->addWidget(statusLabel_);
+    inner->addWidget(statusLabel_);
 
     // Proxy row (one slim line) --------------------------------------------------
     auto *proxyRow = new QHBoxLayout();
     proxyRow->setSpacing(8);
-    proxyCheck_ = new QCheckBox("Proxy", central);
+    proxyCheck_ = new QCheckBox("Proxy", content);
     proxyCheck_->setToolTip(
         "Route the client's TCP traffic through a proxy (--proxy-server). "
         "Most users don't need this — the voice fix works without one.");
-    proxyEdit_ = new QLineEdit(central);
+    proxyEdit_ = new QLineEdit(content);
     proxyEdit_->setPlaceholderText("socks5://127.0.0.1:1080");
     proxyEdit_->setEnabled(false);
     proxyRow->addWidget(proxyCheck_);
     proxyRow->addWidget(proxyEdit_, 1);
-    outer->addLayout(proxyRow);
+    inner->addLayout(proxyRow);
     connect(proxyCheck_, &QCheckBox::toggled, this, [this](bool on) {
         proxyEdit_->setEnabled(on);
         saveWidgetsToConfig();
@@ -163,7 +237,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     // Advanced (collapsed) ---------------------------------------------------------
     {
-        auto *advContent = collapsibleSection(central, &advancedToggle_,
+        auto *advContent = collapsibleSection(content, &advancedToggle_,
                                               "Advanced settings");
         auto *advForm = new QFormLayout(advContent);
         triggerCombo_ = new QComboBox(advContent);
@@ -200,12 +274,12 @@ MainWindow::MainWindow(QWidget *parent)
         advForm->addRow("", logCheck_);
         connect(logCheck_, &QCheckBox::toggled, this,
                 [this](bool) { saveWidgetsToConfig(); });
-        outer->addWidget(advContent->parentWidget());
+        inner->addWidget(advContent->parentWidget());
     }
 
     // Diagnostics (collapsed) ------------------------------------------------------
     {
-        auto *diagContent = collapsibleSection(central, &diagnosticsToggle_,
+        auto *diagContent = collapsibleSection(content, &diagnosticsToggle_,
                                                "Diagnostics && log");
         auto *diagLayout = new QVBoxLayout(diagContent);
         doctorLabel_ = new QLabel(diagContent);
@@ -220,13 +294,14 @@ MainWindow::MainWindow(QWidget *parent)
         diagLayout->addWidget(logRefresh, 0, Qt::AlignLeft);
         connect(logRefresh, &QPushButton::clicked, this,
                 [this] { refreshLogView(); });
-        outer->addWidget(diagContent->parentWidget());
+        inner->addWidget(diagContent->parentWidget());
     }
     connect(diagnosticsToggle_, &QToolButton::toggled, this, [this](bool) {
         updateDoctor();
         refreshLogView();
     });
 
+    qApp->installEventFilter(this);
     setCentralWidget(central);
 
     cfg_ = loadConfig(resolvedConfigPath());
@@ -236,31 +311,103 @@ MainWindow::MainWindow(QWidget *parent)
     refreshLogView();
 }
 
+void MainWindow::toggleMaximize()
+{
+    if (isMaximized())
+        showNormal();
+    else
+        showMaximized();
+    updateMaxButton();
+}
+
+void MainWindow::updateMaxButton()
+{
+    if (!maxBtn_)
+        return;
+    const bool maximized = isMaximized();
+    maxBtn_->setText(maximized ? QStringLiteral("❐")
+                               : QStringLiteral("▢"));
+    maxBtn_->setToolTip(maximized ? "Restore" : "Maximize");
+}
+
+bool MainWindow::eventFilter(QObject *obj, QEvent *event)
+{
+    auto *widget = qobject_cast<QWidget *>(obj);
+    if (!widget || widget->window() != this)
+        return QMainWindow::eventFilter(obj, event);
+
+    const auto *mouse = static_cast<QMouseEvent *>(event);
+    switch (event->type()) {
+    case QEvent::MouseButtonPress: {
+        if (mouse->button() != Qt::LeftButton)
+            break;
+        const QPoint global = mouse->globalPosition().toPoint();
+        const QRect rect = geometry();
+        if (!isMaximized()) {
+            const int m = 8;
+            Qt::Edges edges;
+            if (global.x() <= rect.left() + m)
+                edges |= Qt::LeftEdge;
+            if (global.x() >= rect.right() - m)
+                edges |= Qt::RightEdge;
+            if (global.y() <= rect.top() + m)
+                edges |= Qt::TopEdge;
+            if (global.y() >= rect.bottom() - m)
+                edges |= Qt::BottomEdge;
+            if (edges != Qt::Edges()) {
+                if (auto *handle = windowHandle()) {
+                    handle->startSystemResize(edges);
+                    return true;
+                }
+            }
+        }
+        if (titleBar_ && isInTitleBar(widget, titleBar_)) {
+            const QString platform = QGuiApplication::platformName();
+            if (auto *handle = windowHandle();
+                (platform.startsWith(QStringLiteral("wayland"))
+                 || platform == QStringLiteral("xcb"))
+                && handle) {
+                handle->startSystemMove();
+                return true;
+            }
+            // Manual fallback (offscreen/no-WM platforms): track the drag.
+            dragging_ = true;
+            dragOffset_ = global - pos();
+            return true;
+        }
+        break;
+    }
+    case QEvent::MouseMove:
+        if (dragging_) {
+            move(mouse->globalPosition().toPoint() - dragOffset_);
+            return true;
+        }
+        break;
+    case QEvent::MouseButtonRelease:
+        dragging_ = false;
+        break;
+    case QEvent::MouseButtonDblClick:
+        if (mouse->button() == Qt::LeftButton && titleBar_
+            && isInTitleBar(widget, titleBar_)) {
+            toggleMaximize();
+            return true;
+        }
+        break;
+    default:
+        break;
+    }
+    return QMainWindow::eventFilter(obj, event);
+}
+
 void MainWindow::addCandidateCard(const Candidate &cand)
 {
     const bool flatpak = cand.isFlatpak();
     const bool installed = !flatpak && isInstalledForBinary(cand.binary);
     const bool running = !runningPidsFor(cand).isEmpty();
 
-    // Palette-derived colors with real contrast: flat palette() roles
-    // wash out on some themes (e.g. Breeze dark). Derive card/plate/
-    // border shades from the current palette's luminance instead.
-    const QPalette pal = palette();
-    const bool darkScheme = pal.color(QPalette::Window).lightness() < 128;
-    const QColor base = pal.color(QPalette::Base);
-    const QColor cardBg = darkScheme ? base.lighter(126) : base.darker(104);
-    const QColor plateBg = darkScheme ? base.lighter(152) : base.darker(110);
-    const QColor borderCol =
-        darkScheme ? pal.color(QPalette::Mid).lighter(168)
-                   : pal.color(QPalette::Mid).darker(118);
-    const auto hex = [](const QColor &c) { return c.name(); };
-
+    // Card/plate/badge colors come from the central fixed stylesheet.
     auto *card = new QFrame();
     card->setObjectName("clientCard");
-    card->setStyleSheet(
-        QStringLiteral("QFrame#clientCard { background: %1;"
-                       " border: 1px solid %2; border-radius: 10px; }")
-            .arg(hex(cardBg), hex(borderCol)));
     auto *row = new QHBoxLayout(card);
     row->setContentsMargins(12, 10, 12, 10);
     row->setSpacing(12);
@@ -269,10 +416,6 @@ void MainWindow::addCandidateCard(const Candidate &cand)
     // dark-on-dark) theme icon sits on the same neutral background.
     auto *iconPlate = new QLabel(card);
     iconPlate->setObjectName("iconPlate");
-    iconPlate->setStyleSheet(
-        QStringLiteral("QLabel#iconPlate { background: %1;"
-                       " border-radius: 9px; }")
-            .arg(hex(plateBg)));
     const QIcon icon = QIcon::fromTheme(cand.icon.isEmpty()
                                             ? QStringLiteral("discord")
                                             : cand.icon);
@@ -295,10 +438,7 @@ void MainWindow::addCandidateCard(const Candidate &cand)
     nameRow->addWidget(nameLabel);
     if (installed) {
         auto *badge = new QLabel("Installed", card);
-        badge->setStyleSheet(
-            "background: palette(highlight); color: palette(highlighted-text);"
-            " border-radius: 7px; padding: 1px 7px; font-size: 11px;"
-            " font-weight: 600;");
+        badge->setObjectName("badge");
         nameRow->addWidget(badge, 0, Qt::AlignVCenter);
     }
     nameRow->addStretch();

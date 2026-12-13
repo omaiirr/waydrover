@@ -1034,6 +1034,40 @@ InstallResult installTo(const std::vector<Candidate> &selected,
         && !QFileInfo::exists(instDir + "/drover-packet.bin"))
         copyIfDifferent(srcPacket, instDir + "/drover-packet.bin");
 
+    // Own launcher entry + icons, so the taskbar/alt-tab identify the GUI
+    // (Wayland app_id "waydrover") instead of a generic/wrong icon.
+    {
+        const QString exeDir = QFileInfo(launcherBinary).absolutePath();
+        const QString iconsBase =
+            QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+            + "/icons/hicolor";
+        auto copyIcon = [&](const QString &srcName, const QString &destRel) {
+            const QString src = exeDir + "/" + srcName;
+            if (!QFileInfo::exists(src))
+                return;
+            const QString dest = iconsBase + destRel;
+            QDir().mkpath(QFileInfo(dest).absolutePath());
+            copyIfDifferent(src, dest);
+        };
+        copyIcon("waydrover.svg", "/scalable/apps/waydrover.svg");
+        copyIcon("waydrover.png", "/512x512/apps/waydrover.png");
+        const QString selfDesktop = appsDir + "/waydrover.desktop";
+        if (!QFileInfo::exists(selfDesktop)) {
+            writeTextFile(selfDesktop,
+                          "[Desktop Entry]\nType=Application\n"
+                          "Name=Waydrover\n"
+                          "GenericName=Discord voice helper\n"
+                          "Comment=Drover's UDP voice trick for Discord clients on Linux\n"
+                          "Exec=" + instLauncher + "\n"
+                          "Icon=waydrover\n"
+                          "Terminal=false\n"
+                          "Categories=Network;InstantMessaging;\n"
+                          "StartupWMClass=waydrover\n"
+                          "X-WayDrover=true\n",
+                          nullptr);
+        }
+    }
+
     QJsonObject manifest = loadManifest(instDir);
     QMap<QString, QJsonObject> entriesByPath;
     for (const QJsonValue &v : manifest.value("desktop_files").toArray()) {

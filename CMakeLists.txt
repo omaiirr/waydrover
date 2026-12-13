@@ -4,6 +4,7 @@ project(waydrover VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
 
@@ -21,15 +22,22 @@ target_include_directories(app_core PUBLIC src)
 target_link_libraries(app_core PUBLIC Qt6::Core)
 
 # --- application ------------------------------------------------------------
-add_executable(waydrover src/main.cpp src/mainwindow.cpp src/mainwindow.h)
+add_executable(waydrover src/main.cpp src/mainwindow.cpp src/mainwindow.h resources.qrc)
 target_link_libraries(waydrover PRIVATE app_core Qt6::Gui Qt6::Widgets)
 add_dependencies(waydrover waydrover_shim)
 
-# config template next to the binary in the build tree (dev convenience)
+# config template + icons next to the binary in the build tree (dev
+# convenience; the installer also copies the icons into the user theme)
 add_custom_command(TARGET waydrover POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             ${CMAKE_CURRENT_SOURCE_DIR}/waydrover.ini
-            ${CMAKE_CURRENT_BINARY_DIR}/waydrover.ini)
+            ${CMAKE_CURRENT_BINARY_DIR}/waydrover.ini
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${CMAKE_CURRENT_SOURCE_DIR}/packaging/appimage/waydrover.png
+            ${CMAKE_CURRENT_BINARY_DIR}/waydrover.png
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${CMAKE_CURRENT_SOURCE_DIR}/packaging/appimage/waydrover.svg
+            ${CMAKE_CURRENT_BINARY_DIR}/waydrover.svg)
 
 install(TARGETS waydrover
         RUNTIME DESTINATION bin)
@@ -41,6 +49,8 @@ install(FILES packaging/appimage/waydrover.desktop
         DESTINATION share/applications)
 install(FILES packaging/appimage/waydrover.svg
         DESTINATION share/icons/hicolor/scalable/apps)
+install(FILES packaging/appimage/waydrover.png
+        DESTINATION share/icons/hicolor/512x512/apps)
 
 # --- tests ------------------------------------------------------------------
 enable_testing()

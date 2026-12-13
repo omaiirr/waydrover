@@ -511,6 +511,11 @@ int main(int argc, char *argv[])
         QApplication::setStyle("Fusion");
         QApplication::setApplicationName("Waydrover");
         QApplication::setOrganizationName("Waydrover");
+        // Wayland app_id -> taskbar/alt-tab identify us via waydrover.desktop
+        // + the hicolor icons; the embedded icon covers the window icon
+        // (titlebar/alt-tab) regardless of theme installation state.
+        QApplication::setDesktopFileName(QStringLiteral("waydrover"));
+        QApplication::setWindowIcon(QIcon(QStringLiteral(":/waydrover.png")));
         MainWindow window;
         window.show();
         return app.exec();

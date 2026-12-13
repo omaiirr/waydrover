@@ -3,6 +3,7 @@
 #include "app_core.h"
 
 #include <QMainWindow>
+#include <QPoint>
 #include <optional>
 #include <vector>
 
@@ -22,7 +23,12 @@ class MainWindow : public QMainWindow {
 public:
     explicit MainWindow(QWidget *parent = nullptr);
 
+protected:
+    bool eventFilter(QObject *obj, QEvent *event) override;
+
 private:
+    void toggleMaximize();
+    void updateMaxButton();
     void refreshDetection();
     void rebuildCards();
     void addCandidateCard(const waydrover::Candidate &cand);
@@ -43,6 +49,10 @@ private:
     bool loading_ = false; // true while populating widgets from cfg_
 
     QVBoxLayout *cardsLayout_ = nullptr;
+    QWidget *titleBar_ = nullptr;
+    QPushButton *maxBtn_ = nullptr;
+    bool dragging_ = false;
+    QPoint dragOffset_;
     QLabel *statusLabel_ = nullptr;
     QCheckBox *proxyCheck_ = nullptr;
     QLineEdit *proxyEdit_ = nullptr;
