@@ -1,0 +1,8 @@
+drover.so
+waydrover.log
+drover-packet.bin
+__pycache__/
+*.waydrover-backup
+installed.json
+build/
+dist/

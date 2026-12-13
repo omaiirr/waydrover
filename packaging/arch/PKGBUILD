@@ -1,0 +1,26 @@
+# Maintainer: omairr
+pkgname=waydrover
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Drover's UDP voice trick for Discord clients on Linux (GUI + CLI)"
+arch=('x86_64')
+url="https://github.com/omaiirr/waydrover"
+license=('MIT')
+depends=('qt6-base' 'glibc')
+makedepends=('cmake' 'gcc')
+# Adjust once the repo is published; until then build from a local clone
+# with:  makepkg -si        (in this directory, source= local path works too)
+source=("git+https://github.com/omaiirr/waydrover.git")
+sha256sums=('SKIP')
+
+build() {
+    cd "$srcdir/waydrover"
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+    cmake --build build -j"$(nproc)"
+    ctest --test-dir build --output-on-failure
+}
+
+package() {
+    cd "$srcdir/waydrover"
+    DESTDIR="$pkgdir" cmake --install build
+}

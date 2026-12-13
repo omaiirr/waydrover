@@ -1,0 +1,75 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y qt6-base-dev
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build -j"$(nproc)"
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: CLI smoke test
+        run: |
+          QT_QPA_PLATFORM=offscreen ./build/waydrover detect || true
+          ./build/waydrover run --exe /bin/echo ci-smoke-ok
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waydrover-linux-x86_64
+          path: |
+            build/waydrover
+            build/drover.so
+
+  appimage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build AppImage (glibc 2.35 floor, Ubuntu 22.04 container)
+        run: packaging/appimage/build-appimage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waydrover-appimage
+          path: dist/*.AppImage
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.AppImage
+
+  packages:
+    runs-on: ubuntu-24.04
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: waydrover-linux-x86_64
+          path: build
+      - name: Build .deb and .rpm with nfpm
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work ghcr.io/goreleaser/nfpm:latest \
+            package --config packaging/nfpm-deb.yaml --packager deb --target dist/
+          docker run --rm -v "$PWD:/work" -w /work ghcr.io/goreleaser/nfpm:latest \
+            package --config packaging/nfpm-rpm.yaml --packager rpm --target dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waydrover-packages
+          path: dist/*
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

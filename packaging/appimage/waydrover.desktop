@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Waydrover
+GenericName=Discord voice helper
+Comment=Drover's UDP voice trick for Discord clients on Linux
+Exec=waydrover
+Icon=waydrover
+Terminal=false
+Categories=Network;InstantMessaging;
+Keywords=discord;voice;proxy;
+StartupNotify=true
+StartupWMClass=waydrover

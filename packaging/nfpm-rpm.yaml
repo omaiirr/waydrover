@@ -1,0 +1,22 @@
+name: waydrover
+arch: x86_64
+platform: linux
+version: "0.1.0"
+maintainer: omairr
+description: Drover's UDP voice trick for Discord clients on Linux (GUI + CLI)
+license: MIT
+depends:
+  - qt6-qtbase
+contents:
+  - src: build/waydrover
+    dst: /usr/bin/waydrover
+    file_info:
+      mode: 0755
+  - src: build/drover.so
+    dst: /usr/lib/waydrover/drover.so
+  - src: waydrover.ini
+    dst: /usr/share/waydrover/waydrover.ini
+  - src: packaging/appimage/waydrover.desktop
+    dst: /usr/share/applications/waydrover.desktop
+  - src: packaging/appimage/waydrover.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/waydrover.svg
