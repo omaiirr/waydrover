@@ -74,25 +74,25 @@ sudo cmake --install build        # optional system install
 
 ### GUI (primary interface)
 
-Launch `waydrover` with no arguments. The window is intentionally simple
-(one client picker, one big button):
+Launch `waydrover` with no arguments. The window uses your desktop's
+native Qt theme and shows one card per detected client (icon, installed
+badge, binary path, trigger mode):
 
-1. Pick your Discord client from the detected list (Phoenix is preselected
-   when present), or use **“Choose a different client binary…”** for any
-   binary detection missed.
-2. Hit the big button — **“Install & launch …”** the first time (writes a
+1. On a client's card, hit **“Install & launch”** the first time (writes a
    per-user desktop-entry override in `~/.local/share/applications/`,
    copies Waydrover's files to `~/.local/share/waydrover/`, backs up any
-   pre-existing local entry), then just **“Launch …”** afterwards.
-3. Join a voice channel. Done.
+   pre-existing local entry), then just **“Launch”** afterwards. The
+   secondary button on each card installs/uninstalls that client alone;
+   a running client reads **“Restart & launch”**. **“Custom client
+   binary…”** covers anything detection missed, and the ↻ button
+   re-runs detection.
+2. Join a voice channel. Done.
 
-Secondary actions live below the main button: **Install for other
-clients…** opens a tick-list to install Waydrover for a subset of clients
-at once, **Uninstall** removes it for the selected client, and **Refresh**
-re-runs detection. Proxy, trigger mode, packet file, delay and logging are
-under **Advanced settings**; distro/glibc/shim diagnostics and the live
-`waydrover.log` tail are under **Diagnostics & log**. Settings persist to
-`waydrover.ini`.
+Settings save automatically as you change them (no Save button): the
+proxy row at the bottom, plus trigger mode, packet file, delay and
+logging under **Advanced settings**; distro/glibc/shim diagnostics and
+the live `waydrover.log` tail are under **Diagnostics & log**. Settings
+persist to `waydrover.ini`.
 
 ### CLI (same binary, for scripting)
 

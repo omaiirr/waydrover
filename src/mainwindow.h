@@ -6,16 +6,15 @@
 #include <optional>
 #include <vector>
 
-class QListWidget;
-class QGroupBox;
-class QLineEdit;
-class QComboBox;
-class QSpinBox;
 class QCheckBox;
+class QComboBox;
 class QLabel;
+class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
+class QSpinBox;
 class QToolButton;
+class QVBoxLayout;
 class QWidget;
 
 class MainWindow : public QMainWindow {
@@ -25,38 +24,34 @@ public:
 
 private:
     void refreshDetection();
+    void rebuildCards();
+    void addCandidateCard(const waydrover::Candidate &cand);
     void loadConfigIntoWidgets();
     waydrover::Config configFromWidgets() const;
     void saveWidgetsToConfig();
     void updateDoctor();
     void refreshLogView();
     void setStatus(const QString &text);
-    std::optional<waydrover::Candidate> selectedCandidate() const;
-    void updateSelectionUI();
-    void addCandidateRow(const waydrover::Candidate &cand);
     bool installCandidates(const std::vector<waydrover::Candidate> &selected);
     void launchClient(const waydrover::Candidate &cand);
-    void showInstallDialog();
+    void launchAfterStop(const waydrover::Candidate &cand, int attemptsLeft);
+    void launchNow(const waydrover::Candidate &cand);
     void pickManualClient();
 
     std::vector<waydrover::Candidate> candidates_;
     waydrover::Config cfg_;
+    bool loading_ = false; // true while populating widgets from cfg_
 
-    QListWidget *list_ = nullptr;
-    QLabel *detailLabel_ = nullptr;
-    QLabel *doctorLabel_ = nullptr;
+    QVBoxLayout *cardsLayout_ = nullptr;
     QLabel *statusLabel_ = nullptr;
-    QPushButton *primaryBtn_ = nullptr;
-    QPushButton *uninstallBtn_ = nullptr;
-    QGroupBox *proxyCheck_ = nullptr;
+    QCheckBox *proxyCheck_ = nullptr;
     QLineEdit *proxyEdit_ = nullptr;
     QComboBox *triggerCombo_ = nullptr;
     QLineEdit *packetEdit_ = nullptr;
     QSpinBox *delaySpin_ = nullptr;
     QCheckBox *logCheck_ = nullptr;
     QToolButton *advancedToggle_ = nullptr;
-    QWidget *advancedWidget_ = nullptr;
     QToolButton *diagnosticsToggle_ = nullptr;
-    QWidget *diagnosticsWidget_ = nullptr;
+    QLabel *doctorLabel_ = nullptr;
     QPlainTextEdit *logView_ = nullptr;
 };
