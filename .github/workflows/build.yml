@@ -7,6 +7,10 @@ on:
     types: [published]
   workflow_dispatch:
 
+# softprops/action-gh-release needs write access to attach release assets
+permissions:
+  contents: write
+
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04
@@ -60,10 +64,12 @@ jobs:
           path: build
       - name: Build .deb and .rpm with nfpm
         run: |
+          mkdir -p dist
+          VERSION="$(grep -E '^version:' packaging/nfpm-deb.yaml | awk '{print $2}' | tr -d '\"')"
           docker run --rm -v "$PWD:/work" -w /work ghcr.io/goreleaser/nfpm:latest \
-            package --config packaging/nfpm-deb.yaml --packager deb --target dist/
+            package --config packaging/nfpm-deb.yaml --packager deb --target "dist/waydrover_${VERSION}_amd64.deb"
           docker run --rm -v "$PWD:/work" -w /work ghcr.io/goreleaser/nfpm:latest \
-            package --config packaging/nfpm-rpm.yaml --packager rpm --target dist/
+            package --config packaging/nfpm-rpm.yaml --packager rpm --target "dist/waydrover-${VERSION}-1.x86_64.rpm"
       - uses: actions/upload-artifact@v4
         with:
           name: waydrover-packages

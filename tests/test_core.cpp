@@ -1,6 +1,7 @@
 // Native unit tests for the Waydrover core (no GUI, no display needed).
 #include "app_core.h"
 
+#include <QCoreApplication>
 #include <QFile>
 #include <QTemporaryDir>
 #include <QTextStream>
@@ -49,8 +50,14 @@ static bool writeFile(const QString &path, const QString &text)
     return true;
 }
 
-int main()
+int main(int argc, char *argv[])
 {
+    // Several core paths (findShimPath, QStandardPaths) require a
+    // QCoreApplication instance; without one, applicationFilePath()
+    // returns empty on some Qt versions (e.g. Ubuntu's) and
+    // buildLaunchPlan() short-circuits before populating the env.
+    QCoreApplication app(argc, argv);
+
     // classification
     CHECK(classifyClient({"discord-phoenix", "Discord Phoenix"}) == "phoenix",
           "phoenix before discord");

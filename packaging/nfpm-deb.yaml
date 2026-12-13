@@ -22,3 +22,5 @@ contents:
     dst: /usr/share/applications/waydrover.desktop
   - src: packaging/appimage/waydrover.svg
     dst: /usr/share/icons/hicolor/scalable/apps/waydrover.svg
+  - src: packaging/appimage/waydrover.png
+    dst: /usr/share/icons/hicolor/512x512/apps/waydrover.png
