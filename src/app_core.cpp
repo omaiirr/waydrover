@@ -7,7 +7,9 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QSet>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSettings>
@@ -15,12 +17,16 @@
 #include <QTextStream>
 
 #include <gnu/libc-version.h>
+#include <signal.h>
 #include <spawn.h>
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <set>
 #include <csignal>
 #include <cstring>
+#include <thread>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -438,6 +444,12 @@ std::optional<Candidate> candidateFromDesktop(const QString &path)
 {
     const QMap<QString, QString> meta = parseDesktopMeta(path);
     if (meta.value("Hidden").toLower() == "true")
+        return std::nullopt;
+    if (meta.value("NoDisplay").toLower() == "true")
+        // Handler-only entries (e.g. com.discord.libdiscord.desktop, the
+        // discord:// scheme handler) are never the menu entry the user
+        // clicks. Letting one win detection writes install overrides to
+        // an invisible file while the visible entry stays untouched.
         return std::nullopt;
     const QString execValue = meta.value("Exec");
     const QString name = meta.value("Name").isEmpty()
@@ -981,6 +993,134 @@ QString appsDirPath()
            + "/applications";
 }
 
+namespace {
+// ~/.config (XDG_CONFIG_HOME), where clients like Sunbird put their
+// ~/.config/autostart/*.desktop login entries.
+QString configHomePath()
+{
+    const QString xdg = qEnvironmentVariable("XDG_CONFIG_HOME");
+    return xdg.isEmpty() ? QDir::homePath() + "/.config" : xdg;
+}
+} // namespace
+
+QString backupsDirPath()
+{
+    return installedDirPath() + "/backups";
+}
+
+QString watchAutostartPath()
+{
+    return configHomePath() + "/autostart/waydrover-watch.desktop";
+}
+
+namespace {
+// Original launcher entries are backed up under the Waydrover data dir,
+// NEVER next to the live entries: systemd's xdg-autostart-generator treats
+// files in ~/.config/autostart as autostart entries even when they are
+// "*.desktop.waydrover-backup", so such a backup launched the STOCK client
+// at login and raced the wrapped entry — that was the "breaks after reboot"
+// bug. Desktop backups are kept out of ~/.local/share/applications for the
+// same hygiene reason.
+void moveLegacyBackup(const QString &oldPath, const QString &newPath)
+{
+    if (oldPath.isEmpty() || !QFileInfo::exists(oldPath))
+        return;
+    if (canonicalOrSelf(oldPath) == canonicalOrSelf(newPath))
+        return;
+    QDir().mkpath(QFileInfo(newPath).absolutePath());
+    if (QFileInfo::exists(newPath)) {
+        // A migrated copy already exists; the legacy file is redundant.
+        QFile::remove(oldPath);
+        return;
+    }
+    if (!QFile::rename(oldPath, newPath)) {
+        if (QFile::copy(oldPath, newPath))
+            QFile::remove(oldPath);
+    }
+}
+
+QString legacyBackupTarget(const QString &oldPath)
+{
+    QString base = QFileInfo(oldPath).fileName();
+    const QString suffix = QStringLiteral(".waydrover-backup");
+    const bool inAutostart =
+        oldPath.startsWith(configHomePath() + "/autostart/");
+    if (base.endsWith(suffix))
+        base.chop(suffix.size());
+    return backupsDirPath() + "/"
+           + (inAutostart ? QStringLiteral("autostart-") : QString())
+           + base + ".bak";
+}
+
+// Move backups written by older builds (next to the entry, e.g.
+// sunbird.desktop.waydrover-backup) into backupsDirPath(), updating the
+// manifest's backup pointers. Also sweeps orphan legacy backups.
+bool migrateLegacyBackups()
+{
+    bool changed = false;
+    const QString instDir = installedDirPath();
+    QJsonObject manifest = loadManifest(instDir);
+    for (const QString &key : {QStringLiteral("desktop_files"),
+                               QStringLiteral("autostart_files")}) {
+        QJsonArray arr = manifest.value(key).toArray();
+        for (int i = 0; i < arr.size(); ++i) {
+            QJsonObject obj = arr.at(i).toObject();
+            const QString old = obj.value("backup").toString();
+            if (old.isEmpty() || !QFileInfo::exists(old))
+                continue;
+            if (old.startsWith(backupsDirPath() + "/"))
+                continue; // already migrated
+            const QString dest = legacyBackupTarget(old);
+            moveLegacyBackup(old, dest);
+            if (QFileInfo::exists(dest)) {
+                obj["backup"] = dest;
+                arr.replace(i, obj);
+                changed = true;
+            }
+        }
+        if (!arr.isEmpty() || manifest.contains(key))
+            manifest[key] = arr;
+    }
+    if (changed)
+        saveManifest(instDir, manifest);
+
+    // Orphan legacy backups with no manifest reference can still poison
+    // login (autostart) or clutter entries; move them to the backup dir.
+    for (const QString &dir : {configHomePath() + "/autostart", appsDirPath()}) {
+        const QFileInfoList files = QDir(dir).entryInfoList(
+            {QStringLiteral("*.waydrover-backup")}, QDir::Files);
+        for (const QFileInfo &fi : files) {
+            moveLegacyBackup(fi.filePath(), legacyBackupTarget(fi.filePath()));
+            if (!QFileInfo::exists(fi.filePath()))
+                changed = true;
+        }
+    }
+    return changed;
+}
+
+bool ensureWatchAutostartFile(const QString &instLauncher)
+{
+    if (instLauncher.isEmpty() || !QFileInfo::exists(instLauncher))
+        return false;
+    const QString path = watchAutostartPath();
+    const QString content =
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Waydrover self-repair\n"
+        "Comment=Keeps Waydrover launch entries healed after client updates\n"
+        "Exec=" + desktopQuote(instLauncher) + " watch\n"
+        "Terminal=false\n"
+        "NoDisplay=true\n"
+        "X-GNOME-Autostart-enabled=true\n";
+    bool ok = false;
+    const QString current = readTextFile(path, &ok);
+    if (ok && current == content)
+        return true;
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    return writeTextFile(path, content, nullptr);
+}
+} // namespace
+
 void refreshDesktopDatabase(const QString &appsDir)
 {
     const QString tool = QStandardPaths::findExecutable("update-desktop-database");
@@ -1001,6 +1141,7 @@ InstallResult installTo(const std::vector<Candidate> &selected,
     const QString appsDir = appsDirPath();
     QDir().mkpath(instDir);
     QDir().mkpath(appsDir);
+    migrateLegacyBackups();
 
     auto copyIfDifferent = [](const QString &src, const QString &dest) {
         if (src.isEmpty() || !QFileInfo::exists(src))
@@ -1052,20 +1193,20 @@ InstallResult installTo(const std::vector<Candidate> &selected,
         copyIcon("waydrover.svg", "/scalable/apps/waydrover.svg");
         copyIcon("waydrover.png", "/512x512/apps/waydrover.png");
         const QString selfDesktop = appsDir + "/waydrover.desktop";
-        if (!QFileInfo::exists(selfDesktop)) {
-            writeTextFile(selfDesktop,
-                          "[Desktop Entry]\nType=Application\n"
-                          "Name=Waydrover\n"
-                          "GenericName=Discord voice helper\n"
-                          "Comment=Drover's UDP voice trick for Discord clients on Linux\n"
-                          "Exec=" + instLauncher + "\n"
-                          "Icon=waydrover\n"
-                          "Terminal=false\n"
-                          "Categories=Network;InstantMessaging;\n"
-                          "StartupWMClass=waydrover\n"
-                          "X-WayDrover=true\n",
-                          nullptr);
-        }
+        const QString selfDesktopContent =
+            "[Desktop Entry]\nType=Application\n"
+            "Name=Waydrover\n"
+            "GenericName=Discord voice helper\n"
+            "Comment=Drover's UDP voice trick for Discord clients on Linux\n"
+            "Exec=" + instLauncher + "\n"
+            "Icon=waydrover\n"
+            "Terminal=false\n"
+            "Categories=Network;InstantMessaging;\n"
+            "StartupWMClass=waydrover\n"
+            "X-WayDrover=true\n";
+        bool selfOk = false;
+        if (readTextFile(selfDesktop, &selfOk) != selfDesktopContent || !selfOk)
+            writeTextFile(selfDesktop, selfDesktopContent, nullptr);
     }
 
     QJsonObject manifest = loadManifest(instDir);
@@ -1073,6 +1214,14 @@ InstallResult installTo(const std::vector<Candidate> &selected,
     for (const QJsonValue &v : manifest.value("desktop_files").toArray()) {
         const QJsonObject obj = v.toObject();
         entriesByPath[obj.value("path").toString()] = obj;
+    }
+    // Login autostart entries (e.g. Sunbird's ~/.config/autostart) are a
+    // separate launcher that also has to route through Waydrover, or every
+    // login resurrects the stock client and silently bypasses the shim.
+    QMap<QString, QJsonObject> autostartByPath;
+    for (const QJsonValue &v : manifest.value("autostart_files").toArray()) {
+        const QJsonObject obj = v.toObject();
+        autostartByPath[obj.value("path").toString()] = obj;
     }
 
     for (const Candidate &cand : selected) {
@@ -1085,14 +1234,17 @@ InstallResult installTo(const std::vector<Candidate> &selected,
                                      : cand.desktopId;
         const QString dest = appsDir + "/" + filename;
         QString backup;
+        const QString backupPath = backupsDirPath() + "/" + filename + ".bak";
         bool ours = false;
         if (QFileInfo::exists(dest)) {
             bool ok = false;
             ours = readTextFile(dest, &ok).contains("X-WayDrover=true");
             if (!ours) {
-                backup = dest + ".waydrover-backup";
-                if (!QFileInfo::exists(backup))
+                backup = backupPath;
+                if (!QFileInfo::exists(backup)) {
+                    QDir().mkpath(backupsDirPath());
                     QFile::copy(dest, backup);
+                }
             }
         }
         QStringList tokens = {instLauncher, "run", "--exe", cand.binary,
@@ -1118,13 +1270,12 @@ InstallResult installTo(const std::vector<Candidate> &selected,
             if (di >= 0 && di + 1 < t.size())
                 passthrough = t.mid(di + 1);
         }
-        if (passthrough.isEmpty()
-            && QFileInfo::exists(dest + ".waydrover-backup")) {
+        if (passthrough.isEmpty() && QFileInfo::exists(backupPath)) {
             // Last resort: the original entry's own Exec args (the backup
             // is the pre-Waydrover launcher, args follow its binary).
             QStringList t;
             tokenizeDesktopExec(
-                parseDesktopMeta(dest + ".waydrover-backup").value("Exec"), t);
+                parseDesktopMeta(backupPath).value("Exec"), t);
             if (t.size() > 1)
                 passthrough = t.mid(1);
         }
@@ -1154,8 +1305,8 @@ InstallResult installTo(const std::vector<Candidate> &selected,
                 entriesByPath.value(dest).value("backup").toString();
             if (!previous.isEmpty() && QFileInfo::exists(previous))
                 backup = previous;
-            else if (QFileInfo::exists(dest + ".waydrover-backup"))
-                backup = dest + ".waydrover-backup"; // legacy installs
+            else if (QFileInfo::exists(backupPath))
+                backup = backupPath;
         }
         QJsonObject entry;
         entry["path"] = dest;
@@ -1163,6 +1314,77 @@ InstallResult installTo(const std::vector<Candidate> &selected,
         entry["client"] = cand.id;
         entry["binary"] = cand.binary;
         entriesByPath[dest] = entry;
+
+        // Wrap a matching login autostart entry too (e.g. Sunbird's
+        // ~/.config/autostart/sunbird.desktop). Without this, the desktop
+        // menu entry is hooked but login (or a self-relaunch that re-runs
+        // the autostart command) starts the client stock, so every session
+        // silently loses the shim.
+        {
+            const QString autoDir = configHomePath() + "/autostart";
+            const QFileInfoList autos =
+                QDir(autoDir).entryInfoList({"*.desktop"}, QDir::Files);
+            for (const QFileInfo &fi : autos) {
+                const QString apath = fi.filePath();
+                bool aok = false;
+                const QString atext = readTextFile(apath, &aok);
+                if (!aok)
+                    continue;
+                QStringList at;
+                tokenizeDesktopExec(
+                    parseDesktopMeta(apath).value("Exec"), at);
+                while (!at.isEmpty() && at.first() == "env") {
+                    at.removeFirst();
+                    while (!at.isEmpty()
+                           && at.first().contains(QLatin1Char('='))
+                           && !at.first().startsWith(QLatin1Char('/')))
+                        at.removeFirst();
+                }
+                if (at.isEmpty())
+                    continue;
+                const QString abin = canonicalOrSelf(expandPath(at.first()));
+                if (abin.isEmpty()
+                    || abin != canonicalOrSelf(cand.binary))
+                    continue; // not this client's autostart entry
+                QString abackup =
+                    autostartByPath.value(apath).value("backup").toString();
+                if (!atext.contains(QStringLiteral("X-WayDrover=true"))) {
+                    if (abackup.isEmpty() || !QFileInfo::exists(abackup)) {
+                        abackup = backupsDirPath() + "/autostart-"
+                                  + fi.fileName() + ".bak";
+                        if (!QFileInfo::exists(abackup)) {
+                            QDir().mkpath(backupsDirPath());
+                            QFile::copy(apath, abackup);
+                        }
+                    }
+                }
+                QStringList atokens = {instLauncher, "run", "--exe",
+                                       cand.binary, "--trigger", cand.trigger};
+                QStringList aextra = at.mid(1);
+                aextra.erase(
+                    std::remove_if(aextra.begin(), aextra.end(),
+                                   [](const QString &s) {
+                                       return s.startsWith(QLatin1Char('%'));
+                                   }),
+                    aextra.end());
+                if (!aextra.isEmpty()) {
+                    atokens.append(QStringLiteral("--"));
+                    atokens += aextra;
+                }
+                QString aerr;
+                if (writeTextFile(apath, rewriteDesktopEntry(atext, atokens),
+                                  &aerr)) {
+                    QJsonObject ae;
+                    ae["path"] = apath;
+                    ae["backup"] = abackup.isEmpty() ? QJsonValue()
+                                                     : QJsonValue(abackup);
+                    ae["client"] = cand.id;
+                    ae["binary"] = cand.binary;
+                    autostartByPath[apath] = ae;
+                }
+            }
+        }
+
         result.installed.append(cand.name);
     }
 
@@ -1170,7 +1392,16 @@ InstallResult installTo(const std::vector<Candidate> &selected,
     for (const QJsonObject &obj : entriesByPath.values())
         arr.append(obj);
     manifest["desktop_files"] = arr;
+    if (!autostartByPath.isEmpty()) {
+        QJsonArray aarr;
+        for (const QJsonObject &obj : autostartByPath.values())
+            aarr.append(obj);
+        manifest["autostart_files"] = aarr;
+    }
     saveManifest(instDir, manifest);
+    // Background self-repair: starts at login and heals launcher entries
+    // within a second of a client updater reverting them.
+    ensureWatchAutostartFile(instLauncher);
     refreshDesktopDatabase(appsDir);
     return result;
 }
@@ -1188,11 +1419,113 @@ bool isInstalledForBinary(const QString &binaryPath)
     return false;
 }
 
+int repairInstalls()
+{
+    const QString instDir = installedDirPath();
+    const QString appsDir = appsDirPath();
+    // Backups left in the launcher dirs by older builds (notably a
+    // *.desktop.waydrover-backup in ~/.config/autostart) must move out even
+    // if nothing else drifted.
+    migrateLegacyBackups();
+    // Reuse the already-installed launcher/shim/config: repair must never
+    // swap them out for whatever binary happens to be running right now
+    // (e.g. an AppImage's temporary extraction path).
+    const QString launcher = instDir + "/waydrover";
+    const QString shim = instDir + "/drover.so";
+    const QString config = instDir + "/waydrover.ini";
+    if (!QFileInfo::exists(launcher) || !QFileInfo::exists(shim))
+        return 0;
+    ensureWatchAutostartFile(launcher);
+
+    const QJsonObject manifest = loadManifest(instDir);
+    QSet<QString> installedBinaries;
+    QSet<QString> installedIds;
+    bool drifted = false;
+    for (const QJsonValue &v : manifest.value("desktop_files").toArray()) {
+        const QJsonObject obj = v.toObject();
+        const QString binary = obj.value("binary").toString();
+        if (!binary.isEmpty())
+            installedBinaries.insert(canonicalOrSelf(binary));
+        const QString id = obj.value("client").toString();
+        if (!id.isEmpty())
+            installedIds.insert(id);
+        const QString path = obj.value("path").toString();
+        bool ok = false;
+        const QString current = readTextFile(path, &ok);
+        // Healthy entry still carries our tag. A client's self-updater
+        // (Sunbird's --launcher-only install) rewrites it to stock, so the
+        // tag disappears — that is drift we must undo.
+        if (!ok || !current.contains(QStringLiteral("X-WayDrover=true")))
+            drifted = true;
+    }
+
+    // Login autostart entries are a second launcher; if one points at an
+    // installed client but is still stock, login bypasses the shim.
+    if (!installedBinaries.isEmpty()) {
+        const QFileInfoList autos =
+            QDir(configHomePath() + "/autostart")
+                .entryInfoList({"*.desktop"}, QDir::Files);
+        for (const QFileInfo &fi : autos) {
+            bool ok = false;
+            const QString atext = readTextFile(fi.filePath(), &ok);
+            if (!ok || atext.contains(QStringLiteral("X-WayDrover=true")))
+                continue;
+            QStringList at;
+            tokenizeDesktopExec(
+                parseDesktopMeta(fi.filePath()).value("Exec"), at);
+            while (!at.isEmpty() && at.first() == "env") {
+                at.removeFirst();
+                while (!at.isEmpty()
+                       && at.first().contains(QLatin1Char('='))
+                       && !at.first().startsWith(QLatin1Char('/')))
+                    at.removeFirst();
+            }
+            if (at.isEmpty())
+                continue;
+            const QString abin = canonicalOrSelf(expandPath(at.first()));
+            if (!abin.isEmpty() && installedBinaries.contains(abin))
+                drifted = true;
+        }
+    }
+    if (installedBinaries.isEmpty() || !drifted)
+        return 0;
+
+    std::vector<Candidate> selected;
+    for (const Candidate &cand : detectClients()) {
+        if (installedBinaries.contains(canonicalOrSelf(cand.binary))
+            || installedIds.contains(cand.id))
+            selected.push_back(cand);
+    }
+    if (selected.empty())
+        return 0;
+
+    const InstallResult res = installTo(selected, launcher, shim, config);
+    if (!res.error.isEmpty())
+        return 0;
+    return static_cast<int>(res.installed.size());
+}
+
+void ensureWatchRunning()
+{
+    const QString instDir = installedDirPath();
+    const QString launcher = instDir + "/waydrover";
+    if (!QFileInfo::exists(launcher)
+        || !QFileInfo::exists(instDir + "/installed.json"))
+        return;
+    QLockFile lock(instDir + "/watch.lock");
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock(0))
+        return; // the watcher already holds the lock
+    lock.unlock();
+    QProcess::startDetached(launcher, {QStringLiteral("watch")});
+}
+
 UninstallResult uninstallFrom(const QStringList &onlyClientIds, bool purge)
 {
     UninstallResult result;
     const QString instDir = installedDirPath();
     const QString appsDir = appsDirPath();
+    migrateLegacyBackups();
     QJsonObject manifest = loadManifest(instDir);
     QJsonArray entriesArr = manifest.value("desktop_files").toArray();
 
@@ -1217,7 +1550,9 @@ UninstallResult uninstallFrom(const QStringList &onlyClientIds, bool purge)
             if (readTextFile(info.filePath(), &ok).contains("X-WayDrover=true")) {
                 QJsonObject obj;
                 obj["path"] = info.filePath();
-                obj["backup"] = info.filePath() + ".waydrover-backup";
+                const QString bak =
+                    backupsDirPath() + "/" + info.fileName() + ".bak";
+                obj["backup"] = bak;
                 toRemove.push_back(obj);
             }
         }
@@ -1236,14 +1571,48 @@ UninstallResult uninstallFrom(const QStringList &onlyClientIds, bool purge)
         }
     }
 
-    if (!remaining.empty()) {
-        QJsonArray arr;
-        for (const auto &obj : remaining)
-            arr.append(obj);
-        manifest["desktop_files"] = arr;
+    // Restore login autostart entries we wrapped, so login stops routing
+    // through Waydrover once the client is uninstalled.
+    QJsonArray autoArr = manifest.value("autostart_files").toArray();
+    QJsonArray autoRemaining;
+    for (const QJsonValue &v : autoArr) {
+        const QJsonObject obj = v.toObject();
+        const bool match = wanted.isEmpty()
+                           || wanted.contains(obj.value("client").toString().toLower());
+        if (!match) {
+            autoRemaining.append(obj);
+            continue;
+        }
+        const QString dest = obj.value("path").toString();
+        const QString backup = obj.value("backup").toString();
+        if (!dest.isEmpty() && !backup.isEmpty()
+            && QFileInfo::exists(backup)) {
+            QFile::remove(dest);
+            QFile::copy(backup, dest);
+            QFile::remove(backup);
+            result.restored.append(QFileInfo(dest).fileName());
+        }
+    }
+
+    const bool haveDesktop = !remaining.empty();
+    const bool haveAuto = !autoRemaining.isEmpty();
+    if (haveDesktop || haveAuto) {
+        if (haveDesktop) {
+            QJsonArray arr;
+            for (const auto &obj : remaining)
+                arr.append(obj);
+            manifest["desktop_files"] = arr;
+        } else {
+            manifest.remove("desktop_files");
+        }
+        if (haveAuto)
+            manifest["autostart_files"] = autoRemaining;
+        else
+            manifest.remove("autostart_files");
         saveManifest(instDir, manifest);
     } else {
         QFile::remove(instDir + "/installed.json");
+        QFile::remove(watchAutostartPath());
         if (purge) {
             QDir(instDir).removeRecursively();
             result.removed.append(instDir);
@@ -1440,7 +1809,120 @@ int launchCandidate(const LaunchPlan &plan, QString *error)
         if (error) *error = QString("posix_spawn failed: %1").arg(std::strerror(rc));
         return -1;
     }
+    // Reap the child when it eventually exits. Without this a client that
+    // exits immediately (e.g. single-instance hand-off to a still-running
+    // instance) lingers as a zombie under the GUI process forever.
+    std::thread([pid] {
+        int status = 0;
+        while (::waitpid(pid, &status, 0) == -1 && errno == EINTR) {
+        }
+    }).detach();
     return static_cast<int>(pid);
+}
+
+namespace {
+volatile sig_atomic_t g_runStopSignal = 0;
+
+void runStopHandler(int sig)
+{
+    g_runStopSignal = sig;
+}
+} // namespace
+
+int runLaunchPlanAndWait(const LaunchPlan &plan, QString *error)
+{
+    if (!plan.error.isEmpty()) {
+        if (error) *error = plan.error;
+        return -1;
+    }
+    SpawnArrays arrays;
+    if (!arrays.build(plan)) {
+        if (error) *error = "empty launch argv";
+        return -1;
+    }
+    pid_t pid = 0;
+    const int rc = posix_spawn(&pid, arrays.storage.at(0).constData(), nullptr,
+                               nullptr, arrays.argv.data(), arrays.envp.data());
+    if (rc != 0) {
+        if (error) *error = QString("posix_spawn failed: %1").arg(std::strerror(rc));
+        return -1;
+    }
+
+    struct sigaction sa;
+    struct sigaction oldTerm, oldInt, oldHup;
+    std::memset(&sa, 0, sizeof sa);
+    sa.sa_handler = runStopHandler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, &oldTerm);
+    sigaction(SIGINT, &sa, &oldInt);
+    sigaction(SIGHUP, &sa, &oldHup);
+    g_runStopSignal = 0;
+
+    // Re-assert our launcher entries while the client runs: its self-updater
+    // can rewrite them mid-session, and if the machine shuts down (or this
+    // launcher is killed) the post-exit repair would never run. This keeps
+    // the next boot/menu click healed even then.
+    repairInstalls();
+    auto nextRepair =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    int status = 0;
+    bool exited = false;
+    for (;;) {
+        const pid_t r = ::waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            exited = true;
+            break;
+        }
+        if (r == -1 && errno != EINTR)
+            break;
+        if (g_runStopSignal != 0) {
+            const int sig = static_cast<int>(g_runStopSignal);
+            // Session shutdown: pass the signal on to the client, repair
+            // what its updater reverted, then exit with the same signal.
+            ::kill(pid, sig);
+            const auto stopBy = std::chrono::steady_clock::now()
+                                + std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < stopBy) {
+                const pid_t rr = ::waitpid(pid, &status, WNOHANG);
+                if (rr == pid) {
+                    exited = true;
+                    break;
+                }
+                if (rr == -1 && errno != EINTR)
+                    break;
+                ::usleep(100 * 1000);
+            }
+            repairInstalls();
+            sigaction(SIGTERM, &oldTerm, nullptr);
+            sigaction(SIGINT, &oldInt, nullptr);
+            sigaction(SIGHUP, &oldHup, nullptr);
+            ::raise(sig);
+            return 128 + sig;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextRepair) {
+            repairInstalls();
+            nextRepair = now + std::chrono::seconds(2);
+        }
+        ::usleep(200 * 1000);
+    }
+
+    sigaction(SIGTERM, &oldTerm, nullptr);
+    sigaction(SIGINT, &oldInt, nullptr);
+    sigaction(SIGHUP, &oldHup, nullptr);
+
+    // Sunbird's installer rewrites its stock .desktop during startup (when
+    // its launcher CRC changes), which would silently drop us from the menu
+    // on the next launch. The client has now exited, so put our override
+    // back — that makes close-and-reopen keep working.
+    repairInstalls();
+    if (!exited)
+        return 0;
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    if (WIFSIGNALED(status))
+        return 128 + WTERMSIG(status);
+    return 0;
 }
 
 bool execLaunchPlan(const LaunchPlan &plan, QString *error)

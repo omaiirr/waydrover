@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(waydrover VERSION 0.1.0 LANGUAGES C CXX)
+project(waydrover VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,6 +24,7 @@ target_link_libraries(app_core PUBLIC Qt6::Core)
 # --- application ------------------------------------------------------------
 add_executable(waydrover src/main.cpp src/mainwindow.cpp src/mainwindow.h resources.qrc)
 target_link_libraries(waydrover PRIVATE app_core Qt6::Gui Qt6::Widgets)
+target_compile_definitions(waydrover PRIVATE WAYDROVER_VERSION="${PROJECT_VERSION}")
 add_dependencies(waydrover waydrover_shim)
 
 # config template + icons next to the binary in the build tree (dev

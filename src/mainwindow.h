@@ -40,7 +40,8 @@ private:
     void setStatus(const QString &text);
     bool installCandidates(const std::vector<waydrover::Candidate> &selected);
     void launchClient(const waydrover::Candidate &cand);
-    void launchAfterStop(const waydrover::Candidate &cand, int attemptsLeft);
+    void launchAfterStop(const waydrover::Candidate &cand, int attemptsLeft,
+                         bool escalated = false);
     void launchNow(const waydrover::Candidate &cand);
     void pickManualClient();
 

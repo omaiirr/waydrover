@@ -1,7 +1,7 @@
 name: waydrover
 arch: x86_64
 platform: linux
-version: "0.1.0"
+version: "0.2.0"
 maintainer: omairr
 description: Drover's UDP voice trick for Discord clients on Linux (GUI + CLI)
 license: MIT

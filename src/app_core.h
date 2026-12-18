@@ -79,6 +79,8 @@ QString rewriteDesktopEntry(const QString &text, const QStringList &tokens);
 QString templateDesktopEntry(const Candidate &cand, const QStringList &tokens);
 QString installedDirPath();
 QString appsDirPath();
+QString backupsDirPath();
+QString watchAutostartPath();
 void refreshDesktopDatabase(const QString &appsDir);
 
 struct InstallResult {
@@ -123,6 +125,22 @@ LaunchPlan buildLaunchPlan(const Candidate &cand, const Config &cfg,
 int launchCandidate(const LaunchPlan &plan, QString *error = nullptr);
 // Replace this process (CLI `run`). Only returns on failure.
 bool execLaunchPlan(const LaunchPlan &plan, QString *error = nullptr);
+// Spawn the plan and wait for the client to exit (CLI `run`). Returns the
+// child's exit code, or -1 on spawn failure.
+int runLaunchPlanAndWait(const LaunchPlan &plan, QString *error = nullptr);
+
+// Re-assert Waydrover's desktop/autostart overrides after a client's own
+// updater (e.g. Sunbird's installer) rewrote the stock entries and erased
+// ours. Also migrates legacy backups out of the launcher directories (a
+// backup left in ~/.config/autostart is treated as a real autostart entry by
+// systemd and launches the stock client at login) and keeps the self-repair
+// watch autostart entry present. Returns the number of clients re-applied.
+int repairInstalls();
+
+// Start the background self-repair watcher (`waydrover watch`) if it is not
+// already running. Uses the installed launcher, never a transient AppImage
+// path. No-op when Waydrover has no installs registered.
+void ensureWatchRunning();
 
 // ---------------------------------------------------------------------------
 // System info (Doctor view / diagnostics)

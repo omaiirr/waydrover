@@ -1,6 +1,6 @@
 # Maintainer: omairr
 pkgname=waydrover
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Drover's UDP voice trick for Discord clients on Linux (GUI + CLI)"
 arch=('x86_64')

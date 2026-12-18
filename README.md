@@ -54,10 +54,32 @@ waydrover detect                     # list detected clients
 waydrover run phoenix                # launch by client id (--exe PATH for a custom binary)
 waydrover install --clients phoenix,vesktop   # subset (--yes for all, interactive picker by default)
 waydrover uninstall --clients vesktop         # --purge also deletes ~/.local/share/waydrover
+waydrover repair                      # re-apply entries a client updater reverted
+waydrover watch                       # background self-repair watcher (auto-starts at login)
+waydrover version
 ```
 
 Add `--restart` when a client is already running (a second launch would hand
 off to the un-preloaded instance).
+
+**Self-repair.** Some clients update themselves on launch (or on boot) and
+rewrite their `.desktop` and `~/.config/autostart` entries back to stock —
+Sunbird does this, which silently drops Waydrover from the app menu and
+starts the un-hooked client at login. Waydrover heals its entries
+automatically:
+
+- a lightweight background watcher (`waydrover watch`, installed as
+  `~/.config/autostart/waydrover-watch.desktop`) checks every second and
+  re-applies overrides within a moment of a client reverting them;
+- `run` also re-applies during the session (every 2 s and on exit/SIGTERM),
+  so closing the client or shutting down keeps the next launch hooked;
+- the GUI repairs at startup and every 15 s; `waydrover repair` does it on
+  demand.
+
+Original launchers are backed up under `~/.local/share/waydrover/backups/`,
+never next to the live entries (a backup left in `~/.config/autostart` is
+itself treated as an autostart entry by systemd and would launch the stock
+client at login). Older in-place backups are migrated automatically.
 
 ## Configuration
 

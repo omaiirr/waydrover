@@ -312,6 +312,7 @@ typedef struct {
     uint64_t cookie; /* SO_COOKIE, distinguishes reused fds (0 = unknown) */
     int type;        /* 0 unknown, SOCK_DGRAM, SOCK_STREAM */
     int first_done;
+    int observed;    /* first datagram of any length already logged */
 } sock_item_t;
 
 static sock_item_t g_socks[MAX_TRACKED_SOCKETS];
@@ -365,11 +366,13 @@ static int mark_first_datagram(int fd)
         g_socks[idx].cookie = cookie;
         g_socks[idx].type = sock_type_of(fd);
         g_socks[idx].first_done = 0;
+        g_socks[idx].observed = 0;
     } else if (g_socks[idx].cookie != cookie) {
         /* fd reused by a new socket */
         g_socks[idx].cookie = cookie;
         g_socks[idx].type = sock_type_of(fd);
         g_socks[idx].first_done = 0;
+        g_socks[idx].observed = 0;
     }
     if (g_socks[idx].type == SOCK_DGRAM && !g_socks[idx].first_done) {
         g_socks[idx].first_done = 1;
@@ -755,11 +758,55 @@ __attribute__((constructor)) static void waydrover_init(int argc, char **argv)
 
 /* ---------------- hooks ---------------- */
 
+/* Diagnostic: in 74 mode, log the first datagram of a non-74 length seen
+ * on each UDP socket, once per fd. This distinguishes "the client never
+ * reached voice UDP" from "it sends a different packet size, so the 74
+ * trigger never fires". Bounded (one line per fd); no effect on firing. */
+static int g_observed_fds[256];
+static int g_observed_count;
+
+static void note_observed(int fd, size_t len,
+                          const struct sockaddr *to, socklen_t tolen)
+{
+    if (g_trigger_first || !g_log_enabled)
+        return;
+    if (len == 0 || len == 74)
+        return; /* 74 is a candidate and logs itself when it fires */
+    pthread_mutex_lock(&g_sock_lock);
+    for (int i = 0; i < g_observed_count; i++) {
+        if (g_observed_fds[i] == fd) {
+            pthread_mutex_unlock(&g_sock_lock);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&g_sock_lock);
+
+    const int is_udp = (sock_type_of(fd) == SOCK_DGRAM);
+    pthread_mutex_lock(&g_sock_lock);
+    int fresh = 1;
+    for (int i = 0; i < g_observed_count; i++)
+        if (g_observed_fds[i] == fd)
+            fresh = 0;
+    if (fresh && g_observed_count < (int)(sizeof g_observed_fds /
+                                          sizeof g_observed_fds[0]))
+        g_observed_fds[g_observed_count++] = fd;
+    pthread_mutex_unlock(&g_sock_lock);
+    if (!fresh || !is_udp)
+        return;
+
+    char dest[80];
+    format_dest(to, tolen, dest, sizeof dest);
+    log_line("udp: observed fd=%d len=%zu dest=%s trigger=74 "
+             "(not 74: trick will not fire on this socket)",
+             fd, len, dest);
+}
+
 static int candidate_and_first(int fd, size_t len,
                                const struct sockaddr *to, socklen_t tolen)
 {
     if (!g_active)
         return 0;
+    note_observed(fd, len, to, tolen);
     if (!len_is_candidate(len))
         return 0;
     if (g_trigger_first && dest_skippable(to, tolen))

@@ -28,6 +28,9 @@
 #include <QWidget>
 #include <QWindow>
 
+#include <csignal>
+#include <unistd.h>
+
 using namespace waydrover;
 
 namespace {
@@ -309,6 +312,20 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none;
     refreshDetection();
     updateDoctor();
     refreshLogView();
+
+    // Some clients (Sunbird) rewrite their own .desktop entry to stock as
+    // part of an update, which silently drops Waydrover from the menu on the
+    // next launch. Re-assert our overrides at startup and periodically while
+    // the window is open so a GUI-launched session heals itself too.
+    repairInstalls();
+    auto *heal = new QTimer(this);
+    connect(heal, &QTimer::timeout, this, [this] {
+        if (repairInstalls() > 0) {
+            setStatus("Re-applied launch entries after a client update.");
+            refreshDetection();
+        }
+    });
+    heal->start(15000);
 }
 
 void MainWindow::toggleMaximize()
@@ -597,6 +614,7 @@ bool MainWindow::installCandidates(const std::vector<Candidate> &selected)
     setStatus(msg);
     refreshDetection();
     updateDoctor();
+    ensureWatchRunning();
     return true;
 }
 
@@ -611,13 +629,26 @@ void MainWindow::launchClient(const Candidate &cand)
     launchNow(cand);
 }
 
-void MainWindow::launchAfterStop(const Candidate &cand, int attemptsLeft)
+void MainWindow::launchAfterStop(const Candidate &cand, int attemptsLeft,
+                                 bool escalated)
 {
-    if (!runningPidsFor(cand).isEmpty() && attemptsLeft > 0) {
+    const QList<int> pids = runningPidsFor(cand);
+    if (!pids.isEmpty() && attemptsLeft > 0) {
         QTimer::singleShot(400, this,
-                           [this, cand, attemptsLeft] {
-                               launchAfterStop(cand, attemptsLeft - 1);
+                           [this, cand, attemptsLeft, escalated] {
+                               launchAfterStop(cand, attemptsLeft - 1, escalated);
                            });
+        return;
+    }
+    if (!pids.isEmpty() && !escalated) {
+        // Old instance is taking too long to die (Phoenix shutdown can
+        // exceed the poll window). Launching now would make the new
+        // instance single-instance-hand-off to the non-preloaded old one
+        // and exit immediately — kill it and poll again.
+        for (int pid : pids)
+            ::kill(pid, SIGKILL);
+        setStatus("Forcing " + cand.name + " to quit, then relaunching…");
+        launchAfterStop(cand, 10, true);
         return;
     }
     launchNow(cand);

@@ -126,6 +126,20 @@ int main(int argc, char *argv[])
         }
     }
 
+    // NoDisplay handler entries must never win detection (the override
+    // would land on an invisible .desktop file while the visible menu
+    // entry stays untouched — the "waydrover stopped working" bug).
+    {
+        const QString binary = td.path() + "/discord-phoenix";
+        const QString desktop = td.path() + "/com.discord.libdiscord.desktop";
+        CHECK(writeFile(desktop,
+                        "[Desktop Entry]\nType=Application\nName=Discord\n"
+                        "NoDisplay=true\nExec=\"" + binary + "\" %U\n"),
+              "write NoDisplay desktop");
+        CHECK(!candidateFromDesktop(desktop).has_value(),
+              "NoDisplay entry is skipped");
+    }
+
     // waydrover-installed override resolves back to the client binary
     {
         const QString binary = td.path() + "/discord-phoenix";
@@ -311,10 +325,14 @@ int main(int argc, char *argv[])
     // args + %U, backs up the original, uninstall restores it verbatim
     {
         const QString savedXdg = qEnvironmentVariable("XDG_DATA_HOME");
+        const QString savedCfg = qEnvironmentVariable("XDG_CONFIG_HOME");
         const QString fakeXdg = td.path() + "/xdgdata2";
+        const QString fakeCfg = td.path() + "/xdgcfg2";
         const QString apps = fakeXdg + "/applications";
         QDir().mkpath(apps);
+        QDir().mkpath(fakeCfg + "/autostart");
         qputenv("XDG_DATA_HOME", fakeXdg.toUtf8());
+        qputenv("XDG_CONFIG_HOME", fakeCfg.toUtf8());
         const QString binary = td.path() + "/vesktop-real";
         CHECK(writeFile(binary, "ELF"), "write fake vesktop binary");
         const QString desktop = apps + "/vesktop.desktop";
@@ -337,13 +355,17 @@ int main(int argc, char *argv[])
         CHECK(installed.contains("--enable-low-end-device-mode"),
               "installed entry keeps client extra args");
         CHECK(installed.contains(" %U"), "installed entry keeps %U field code");
-        CHECK(QFileInfo::exists(desktop + ".waydrover-backup"),
-              "original entry backed up");
+        CHECK(QFileInfo::exists(backupsDirPath() + "/vesktop.desktop.bak"),
+              "original entry backed up outside launcher dir");
+        CHECK(!QFileInfo::exists(desktop + ".waydrover-backup"),
+              "no backup left next to the live entry");
+        CHECK(QFileInfo::exists(watchAutostartPath()),
+              "self-repair watch autostart installed");
         // reinstall over our own override: backup pointer must survive
         InstallResult res2 = installTo({cand}, "/bin/true", fakeShim, QString());
         CHECK(res2.error.isEmpty(), "reinstall over own override");
         CHECK(readAll(installedDirPath() + "/installed.json")
-                  .contains("waydrover-backup"),
+                  .contains("vesktop.desktop.bak"),
               "manifest keeps backup pointer across reinstall");
         // simulate a reinstall that lost the passthrough args (older
         // builds rewrote Exec=... -- %U): install must recover the
@@ -366,6 +388,212 @@ int main(int argc, char *argv[])
             qunsetenv("XDG_DATA_HOME");
         else
             qputenv("XDG_DATA_HOME", savedXdg.toUtf8());
+        if (savedCfg.isEmpty())
+            qunsetenv("XDG_CONFIG_HOME");
+        else
+            qputenv("XDG_CONFIG_HOME", savedCfg.toUtf8());
+    }
+
+    // repairInstalls: a client's self-updater (Sunbird's installer) rewrote
+    // its stock .desktop and erased our tag; repair must re-apply it without
+    // a manual reinstall, and leave a healthy entry alone.
+    {
+        const QString savedXdg = qEnvironmentVariable("XDG_DATA_HOME");
+        const QString savedCfg = qEnvironmentVariable("XDG_CONFIG_HOME");
+        const QString fakeXdg = td.path() + "/xdgdata-repair";
+        const QString fakeCfg = td.path() + "/xdgcfg-repair";
+        const QString apps = fakeXdg + "/applications";
+        QDir().mkpath(apps);
+        QDir().mkpath(fakeCfg + "/autostart");
+        qputenv("XDG_DATA_HOME", fakeXdg.toUtf8());
+        qputenv("XDG_CONFIG_HOME", fakeCfg.toUtf8());
+
+        QDir().mkpath(installedDirPath());
+        CHECK(writeFile(installedDirPath() + "/waydrover", "#!/bin/sh\n"),
+              "write fake installed launcher");
+        CHECK(writeFile(installedDirPath() + "/drover.so", "fake"),
+              "write fake installed shim");
+
+        const QString binary = td.path() + "/Discord";
+        CHECK(writeFile(binary, "ELF"), "write fake client binary");
+        const QString desktop = apps + "/discord-fake.desktop";
+        CHECK(writeFile(desktop,
+                        "[Desktop Entry]\nType=Application\nName=Discord\n"
+                        "Exec=" + binary + " %U\n"),
+              "write stock desktop (pre-drift)");
+        CHECK(writeFile(installedDirPath() + "/installed.json",
+                        "{\"desktop_files\": [{\"path\": \"" + desktop
+                            + "\", \"client\": \"discord\", \"binary\": \""
+                            + binary + "\"}]}"),
+              "write repair manifest");
+
+        CHECK(repairInstalls() >= 1, "repairInstalls re-applies drifted entry");
+        CHECK(readAll(desktop).contains("X-WayDrover=true"),
+              "repair restored the Waydrover tag");
+        CHECK(readAll(desktop).contains(binary),
+              "repaired entry still points at the client binary");
+        CHECK(repairInstalls() == 0, "healthy entry needs no repair");
+
+        if (savedXdg.isEmpty())
+            qunsetenv("XDG_DATA_HOME");
+        else
+            qputenv("XDG_DATA_HOME", savedXdg.toUtf8());
+        if (savedCfg.isEmpty())
+            qunsetenv("XDG_CONFIG_HOME");
+        else
+            qputenv("XDG_CONFIG_HOME", savedCfg.toUtf8());
+    }
+
+    // legacy backup migration: older builds stored backups next to the live
+    // entries. A *.desktop.waydrover-backup in ~/.config/autostart is itself
+    // treated as an autostart entry by systemd's xdg-autostart-generator and
+    // launches the STOCK client at login, racing the wrapped entry — the
+    // "breaks after reboot" bug. Repair must move them out of the launcher
+    // dirs and update the manifest.
+    {
+        const QString savedXdg = qEnvironmentVariable("XDG_DATA_HOME");
+        const QString savedCfg = qEnvironmentVariable("XDG_CONFIG_HOME");
+        const QString fakeXdg = td.path() + "/xdgdata-legacy";
+        const QString fakeCfg = td.path() + "/xdgcfg-legacy";
+        const QString apps = fakeXdg + "/applications";
+        const QString autoDir = fakeCfg + "/autostart";
+        QDir().mkpath(apps);
+        QDir().mkpath(autoDir);
+        qputenv("XDG_DATA_HOME", fakeXdg.toUtf8());
+        qputenv("XDG_CONFIG_HOME", fakeCfg.toUtf8());
+        QDir().mkpath(installedDirPath());
+        CHECK(writeFile(installedDirPath() + "/waydrover", "#!/bin/sh\n"),
+              "write fake launcher (legacy)");
+        CHECK(writeFile(installedDirPath() + "/drover.so", "fake"),
+              "write fake shim (legacy)");
+
+        const QString binary = td.path() + "/DiscordLegacy";
+        CHECK(writeFile(binary, "ELF"), "write fake binary (legacy)");
+        const QString stock =
+            "[Desktop Entry]\nType=Application\nName=Sunbird\nExec=" + binary + "\n";
+        const QString wrapped =
+            "[Desktop Entry]\nType=Application\nName=Sunbird\nExec=/x/waydrover "
+            "run --exe " + binary + " --trigger 74\nX-WayDrover=true\n";
+        const QString desktop = apps + "/sunbird.desktop";
+        const QString legacyDesktopBak = desktop + ".waydrover-backup";
+        const QString autoFile = autoDir + "/sunbird.desktop";
+        const QString legacyAutoBak = autoFile + ".waydrover-backup";
+        const QString orphanAutoBak = autoDir + "/orphan.desktop.waydrover-backup";
+        CHECK(writeFile(desktop, wrapped), "write wrapped desktop (legacy)");
+        CHECK(writeFile(legacyDesktopBak, stock), "write legacy desktop backup");
+        CHECK(writeFile(autoFile, wrapped), "write wrapped autostart (legacy)");
+        CHECK(writeFile(legacyAutoBak, stock), "write legacy autostart backup");
+        CHECK(writeFile(orphanAutoBak, stock), "write orphan autostart backup");
+        CHECK(writeFile(installedDirPath() + "/installed.json",
+                        "{ \"desktop_files\": [ { \"path\": \"" + desktop
+                            + "\", \"backup\": \"" + legacyDesktopBak
+                            + "\", \"client\": \"phoenix-sunbird\", \"binary\": \""
+                            + binary
+                            + "\" } ], \"autostart_files\": [ { \"path\": \""
+                            + autoFile + "\", \"backup\": \"" + legacyAutoBak
+                            + "\", \"client\": \"phoenix-sunbird\", \"binary\": \""
+                            + binary + "\" } ] }"),
+              "write legacy manifest");
+
+        repairInstalls();
+        CHECK(!QFileInfo::exists(legacyDesktopBak),
+              "legacy desktop backup moved out of applications");
+        CHECK(!QFileInfo::exists(legacyAutoBak),
+              "legacy autostart backup moved out of autostart");
+        CHECK(!QFileInfo::exists(orphanAutoBak),
+              "orphan legacy autostart backup moved out");
+        CHECK(QDir(autoDir)
+                  .entryList({"*.waydrover-backup"}, QDir::Files)
+                  .isEmpty(),
+              "no backup-looking files remain in autostart");
+        CHECK(QFileInfo::exists(backupsDirPath() + "/sunbird.desktop.bak"),
+              "desktop backup now under waydrover/backups");
+        CHECK(QFileInfo::exists(backupsDirPath()
+                                + "/autostart-sunbird.desktop.bak"),
+              "autostart backup now under waydrover/backups");
+        CHECK(QFileInfo::exists(backupsDirPath()
+                                + "/autostart-orphan.desktop.bak"),
+              "orphan backup now under waydrover/backups");
+        const QString manifest = readAll(installedDirPath() + "/installed.json");
+        CHECK(manifest.contains("waydrover/backups")
+                  && !manifest.contains("waydrover-backup"),
+              "manifest backup pointers updated to backups dir");
+        CHECK(readAll(autoFile).contains("X-WayDrover=true"),
+              "wrapped autostart entry untouched by migration");
+        CHECK(QFileInfo::exists(watchAutostartPath())
+                  && readAll(watchAutostartPath()).contains(" watch"),
+              "watch autostart entry present and points at watch");
+
+        if (savedXdg.isEmpty())
+            qunsetenv("XDG_DATA_HOME");
+        else
+            qputenv("XDG_DATA_HOME", savedXdg.toUtf8());
+        if (savedCfg.isEmpty())
+            qunsetenv("XDG_CONFIG_HOME");
+        else
+            qputenv("XDG_CONFIG_HOME", savedCfg.toUtf8());
+    }
+
+    // autostart takeover: a client's ~/.config/autostart login entry must
+    // route through Waydrover too, else every login bypasses the shim.
+    {
+        const QString savedXdg = qEnvironmentVariable("XDG_DATA_HOME");
+        const QString savedCfg = qEnvironmentVariable("XDG_CONFIG_HOME");
+        const QString fakeXdg = td.path() + "/xdgdata-auto";
+        const QString fakeCfg = td.path() + "/xdgcfg-auto";
+        const QString apps = fakeXdg + "/applications";
+        const QString autoDir = fakeCfg + "/autostart";
+        QDir().mkpath(apps);
+        QDir().mkpath(autoDir);
+        qputenv("XDG_DATA_HOME", fakeXdg.toUtf8());
+        qputenv("XDG_CONFIG_HOME", fakeCfg.toUtf8());
+
+        const QString binary = td.path() + "/Discord";
+        CHECK(writeFile(binary, "ELF"), "write fake binary (autostart)");
+        const QString autoFile = autoDir + "/discord.desktop";
+        const QString stock =
+            "[Desktop Entry]\nType=Application\nName=Discord\n"
+            "Exec=" + binary + "\nHidden=false\n";
+        CHECK(writeFile(autoFile, stock), "write stock autostart entry");
+        auto fakeShim = td.path() + "/drover-auto.so";
+        CHECK(writeFile(fakeShim, "fake"), "write fake shim (autostart)");
+        auto cand = makeCand("discord", binary);
+        InstallResult res = installTo({cand}, "/bin/true", fakeShim, QString());
+        CHECK(res.error.isEmpty(), "install succeeds with autostart");
+        CHECK(readAll(autoFile).contains("X-WayDrover=true"),
+              "autostart entry tagged");
+        CHECK(readAll(autoFile).contains("--exe"),
+              "autostart routes through waydrover");
+        CHECK(readAll(autoFile).contains("Hidden=false"),
+              "autostart keeps unrelated keys");
+        CHECK(QFileInfo::exists(backupsDirPath()
+                                + "/autostart-discord.desktop.bak"),
+              "autostart original backed up under waydrover/backups");
+        CHECK(!QFileInfo::exists(autoFile + ".waydrover-backup"),
+              "no backup left in autostart dir");
+
+        // repair must also heal a reverted autostart entry
+        CHECK(writeFile(autoFile, stock), "revert autostart to stock");
+        CHECK(repairInstalls() >= 1, "repair re-applies reverted autostart");
+        CHECK(readAll(autoFile).contains("X-WayDrover=true"),
+              "autostart repaired");
+
+        // uninstall restores the original autostart entry
+        UninstallResult un = uninstallFrom({"discord"}, false);
+        CHECK(un.restored.size() >= 1, "uninstall restored autostart");
+        CHECK(!readAll(autoFile).contains("X-WayDrover=true"),
+              "autostart restored to stock on uninstall");
+        CHECK(!QFileInfo::exists(watchAutostartPath()),
+              "watch autostart entry removed with last uninstall");
+
+        if (savedXdg.isEmpty())
+            qunsetenv("XDG_DATA_HOME");
+        else
+            qputenv("XDG_DATA_HOME", savedXdg.toUtf8());
+        if (savedCfg.isEmpty())
+            qunsetenv("XDG_CONFIG_HOME");
+        else
+            qputenv("XDG_CONFIG_HOME", savedCfg.toUtf8());
     }
 
     // preload-safe path for a spaced source path

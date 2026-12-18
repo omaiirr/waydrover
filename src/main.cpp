@@ -5,13 +5,21 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QLockFile>
 #include <QProcess>
 #include <QStandardPaths>
+#include <QTimer>
 
 #include <csignal>
+#include <cstring>
 #include <iostream>
+#include <signal.h>
 #include <thread>
 #include <unistd.h>
+
+#ifndef WAYDROVER_VERSION
+#define WAYDROVER_VERSION "0.2.0"
+#endif
 
 using namespace waydrover;
 
@@ -38,7 +46,12 @@ void printUsage(std::ostream &out)
         << "                                  Install desktop entries for the\n"
         << "                                  selected clients (interactive\n"
         << "                                  multi-select by number/id)\n"
-        << "  waydrover uninstall [--clients a,b] [--purge]\n";
+        << "  waydrover uninstall [--clients a,b] [--purge]\n"
+        << "  waydrover repair               Re-apply launch entries a client's\n"
+        << "                                  self-updater reverted to stock\n"
+        << "  waydrover watch                Run the background self-repair\n"
+        << "                                  watcher (auto-starts at login)\n"
+        << "  waydrover version              Print the version\n";
 }
 
 bool isTty()
@@ -369,14 +382,27 @@ int cmdRun(const QStringList &args)
     const LaunchPlan plan = buildLaunchPlan(*cand, cfg, opts.trigger, opts.passthrough);
     if (!plan.error.isEmpty())
         return fail(plan.error);
+
+    // Heal a desktop override a client's self-updater reverted since the
+    // last launch, so this menu click still routes through Waydrover.
+    repairInstalls();
+
     std::cerr << "waydrover: launching " << cand->name.toStdString() << " ("
               << cand->describePath().toStdString() << ", trigger="
               << plan.env.value("WAYDROVER_TRIGGER").toStdString() << ")\n";
     QString execError;
-    execLaunchPlan(plan, &execError);
-    std::cerr << "error: cannot execute " << plan.argv.first().toStdString()
-              << ": " << execError.toStdString() << "\n";
-    return 127;
+    const int rc = runLaunchPlanAndWait(plan, &execError);
+    if (rc < 0) {
+        std::cerr << "error: cannot execute " << plan.argv.first().toStdString()
+                  << ": " << execError.toStdString() << "\n";
+        return 127;
+    }
+    // Sunbird's installer rewrites its stock .desktop during startup (when
+    // its launcher CRC changes), which would silently drop us from the menu
+    // on the next launch. The client has now exited, so put our override
+    // back — that makes close-and-reopen keep working.
+    repairInstalls();
+    return rc;
 }
 
 int cmdInstall(const QStringList &args)
@@ -469,6 +495,71 @@ int cmdInstall(const QStringList &args)
     std::cout << "Launch the client(s) from your app menu as usual — they now "
                  "start through Waydrover.\nConfig: "
               << (installedDirPath() + "/waydrover.ini").toStdString() << "\n";
+    ensureWatchRunning();
+    return 0;
+}
+
+int cmdRepair()
+{
+    const int n = repairInstalls();
+    if (n > 0)
+        std::cout << "re-applied Waydrover launch entries for " << n
+                  << " client(s).\n";
+    else
+        std::cout << "nothing to repair (no drift, or nothing installed).\n";
+    return 0;
+}
+
+volatile sig_atomic_t g_watchStop = 0;
+
+void watchSignalHandler(int)
+{
+    g_watchStop = 1;
+}
+
+// Background self-repair daemon: starts at login (waydrover-watch.desktop)
+// and polls cheaply; whenever a client updater rewrites its desktop or
+// autostart entry back to stock, repairInstalls() puts our override back
+// within about a second so the next menu click / reboot still works.
+int cmdWatch()
+{
+    const QString instDir = installedDirPath();
+    if (!QFileInfo::exists(instDir + "/waydrover")
+        || !QFileInfo::exists(instDir + "/drover.so"))
+        return 0;
+    QDir().mkpath(instDir);
+    QLockFile lock(instDir + "/watch.lock");
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock(0))
+        return 0; // another watcher is already running
+
+    struct sigaction sa;
+    struct sigaction oldTerm, oldInt, oldHup;
+    std::memset(&sa, 0, sizeof sa);
+    sa.sa_handler = watchSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, &oldTerm);
+    sigaction(SIGINT, &sa, &oldInt);
+    sigaction(SIGHUP, &sa, &oldHup);
+    g_watchStop = 0;
+
+    repairInstalls();
+    QTimer timer;
+    QObject::connect(&timer, &QTimer::timeout, [] {
+        if (g_watchStop != 0
+            || !QFileInfo::exists(installedDirPath() + "/installed.json")) {
+            QCoreApplication::quit();
+            return;
+        }
+        repairInstalls();
+    });
+    timer.start(1000);
+    return QCoreApplication::exec();
+}
+
+int cmdVersion()
+{
+    std::cout << "waydrover " << WAYDROVER_VERSION << "\n";
     return 0;
 }
 
@@ -518,11 +609,13 @@ int main(int argc, char *argv[])
         QApplication::setWindowIcon(QIcon(QStringLiteral(":/waydrover.png")));
         MainWindow window;
         window.show();
+        ensureWatchRunning();
         return app.exec();
     }
 
     QCoreApplication app(argc, argv);
     QCoreApplication::setApplicationName("Waydrover");
+    QCoreApplication::setApplicationVersion(QStringLiteral(WAYDROVER_VERSION));
 
     const QString command = args.first();
     const QStringList rest = args.mid(1);
@@ -530,6 +623,8 @@ int main(int argc, char *argv[])
         printUsage(std::cout);
         return 0;
     }
+    if (command == "version" || command == "--version" || command == "-V")
+        return cmdVersion();
     if (command == "detect")
         return cmdDetect();
     if (command == "run")
@@ -538,6 +633,10 @@ int main(int argc, char *argv[])
         return cmdInstall(rest);
     if (command == "uninstall")
         return cmdUninstall(rest);
+    if (command == "repair")
+        return cmdRepair();
+    if (command == "watch" || command == "daemon")
+        return cmdWatch();
     if (command.startsWith(QLatin1Char('-'))
         || classifyClient({command}).isEmpty() == false) {
         // bare `waydrover --exe ...` / `waydrover vesktop` mean `run`
